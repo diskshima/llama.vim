@@ -16,9 +16,14 @@ highlight default llama_hl_fim_info guifg=#77ff2f ctermfg=119
 " general parameters:
 "
 "   endpoint_fim:     llama.cpp server endpoint for FIM completion
+"                     for fim_model_type='qwen' use the /infill endpoint (default)
+"                     for fim_model_type='zeta' use the /completion endpoint
 "   endpoint_inst:    llama.cpp server endpoint for instruction completion
 "   model_fim:        model name in case when multiple models are loaded (optional, recommended: Qwen3 Coder 30B)
 "   model_inst:       instruction model name (optional, recommended: gpt-oss-120b)
+"   fim_model_type:   prompt format for the FIM model
+"                     'qwen' - standard FIM via the /infill endpoint (default, e.g. Qwen2.5-Coder)
+"                     'zeta' - next-edit prediction format used by zeta-2.1 (https://huggingface.co/adilkairolla/zeta-2.1-GGUF)
 "   api_key:          llama.cpp server api key (optional)
 "   n_prefix:         number of lines before the cursor location to include in the local prefix
 "   n_suffix:         number of lines after  the cursor location to include in the local suffix
@@ -67,6 +72,7 @@ let s:default_config = {
     \ 'endpoint_inst':          'http://127.0.0.1:8012/v1/chat/completions',
     \ 'model_fim':              '',
     \ 'model_inst':             '',
+    \ 'fim_model_type':         'qwen',
     \ 'api_key':                '',
     \ 'n_prefix':               256,
     \ 'n_suffix':               64,
@@ -545,6 +551,12 @@ function! s:ring_update()
 
     "let &statusline = 'updated context: ' . len(s:ring_chunks) . ' / ' . len(s:ring_queued)
 
+    " the warmup below uses the /infill request shape; for zeta we just keep
+    " the in-memory ring up to date and let the next FIM call build the prompt
+    if g:llama_config.fim_model_type ==# 'zeta'
+        return
+    endif
+
     " send asynchronous job with the new extra context so that it is ready for the next FIM
     let l:extra = s:ring_get_extra()
 
@@ -600,6 +612,94 @@ endfunction
 " =====================================
 " Fill-in-Middle (FIM) completion
 " =====================================
+
+" build a prompt for the zeta-2.1 next-edit-prediction model
+"
+" format (suffix-prefix-middle):
+"
+"   <[fim-suffix]>
+"   {lines after the editable region}
+"   <[fim-prefix]><filename>{related_file}
+"   {related file content}
+"
+"   <filename>{target_filename}
+"   {lines before the editable region}
+"   <|marker_1|>
+"   {line_cur_prefix}<|user_cursor|>{line_cur_suffix}
+"   <|marker_2|>
+"   <[fim-middle]>
+"
+" the model is expected to fill in the rewritten editable region between
+" <|marker_1|> and <|marker_2|>
+function! s:build_zeta_prompt(prefix_lines, suffix_lines, line_cur_prefix, line_cur_suffix, extra, filename) abort
+    let l:p = "<[fim-suffix]>\n"
+
+    if !empty(a:suffix_lines)
+        let l:p .= join(a:suffix_lines, "\n") . "\n"
+    endif
+
+    let l:p .= "<[fim-prefix]>"
+
+    for l:chunk in a:extra
+        let l:p .= "<filename>" . l:chunk.filename . "\n"
+        let l:p .= l:chunk.text
+        if l:chunk.text[-1:] !=# "\n"
+            let l:p .= "\n"
+        endif
+        let l:p .= "\n"
+    endfor
+
+    let l:p .= "<filename>" . a:filename . "\n"
+
+    if !empty(a:prefix_lines)
+        let l:p .= join(a:prefix_lines, "\n") . "\n"
+    endif
+
+    let l:p .= "<|marker_1|>\n"
+    let l:p .= a:line_cur_prefix . "<|user_cursor|>" . a:line_cur_suffix . "\n"
+    let l:p .= "<|marker_2|>\n"
+    let l:p .= "<[fim-middle]>"
+
+    return l:p
+endfunction
+
+" extract the insertion text from a zeta-2.1 model response
+"
+" the model returns the rewritten editable region, surrounded by <|marker_1|>
+" / <|marker_2|>. it should preserve the original line_cur_prefix at the start
+" and line_cur_suffix at the end - everything between is the insertion that
+" should be displayed at the cursor position
+function! s:parse_zeta_content(content, line_cur_prefix, line_cur_suffix) abort
+    let l:c = a:content
+
+    " trim leading whitespace and the opening marker
+    let l:c = substitute(l:c, '^\s*', '', '')
+    let l:c = substitute(l:c, '^<|marker_1|>\n\?', '', '')
+
+    " the closing marker should have been stripped by the stop string, but be defensive
+    let l:c = substitute(l:c, '<|marker_2|>.*$', '', '')
+    let l:c = substitute(l:c, '\n\+$', '', '')
+
+    " strip the original prefix/suffix that the model echoed back
+    if !empty(a:line_cur_prefix) && stridx(l:c, a:line_cur_prefix) == 0
+        let l:c = strpart(l:c, len(a:line_cur_prefix))
+    endif
+
+    if !empty(a:line_cur_suffix) && len(l:c) >= len(a:line_cur_suffix)
+        let l:tail_off = len(l:c) - len(a:line_cur_suffix)
+        if strpart(l:c, l:tail_off) ==# a:line_cur_suffix
+            let l:c = strpart(l:c, 0, l:tail_off)
+        endif
+    endif
+
+    " if the model ever leaks the cursor token, drop everything after it
+    let l:cur_off = stridx(l:c, '<|user_cursor|>')
+    if l:cur_off >= 0
+        let l:c = strpart(l:c, 0, l:cur_off)
+    endif
+
+    return l:c
+endfunction
 
 " get the local context at a specified position
 " a:prev can optionally contain a previous completion for this position
@@ -793,36 +893,81 @@ function! llama#fim(pos_x, pos_y, is_auto, prev, use_cache) abort
 
     let l:extra = s:ring_get_extra()
 
-    let l:request = {
-        \ 'id_slot':          0,
-        \ 'input_prefix':     l:prefix,
-        \ 'input_suffix':     l:suffix,
-        \ 'input_extra':      l:extra,
-        \ 'prompt':           l:middle,
-        \ 'n_predict':        g:llama_config.n_predict,
-        \ 'stop':             g:llama_config.stop_strings,
-        \ 'n_indent':         l:indent,
-        \ 'top_k':            40,
-        \ 'top_p':            0.90,
-        \ 'samplers':         ["top_k", "top_p", "infill"],
-        \ 'stream':           v:false,
-        \ 'cache_prompt':     v:true,
-        \ 't_max_prompt_ms':  g:llama_config.t_max_prompt_ms,
-        \ 't_max_predict_ms': l:t_max_predict_ms,
-        \ 'response_fields':  [
-        \                       "content",
-        \                       "timings/prompt_n",
-        \                       "timings/prompt_ms",
-        \                       "timings/prompt_per_token_ms",
-        \                       "timings/prompt_per_second",
-        \                       "timings/predicted_n",
-        \                       "timings/predicted_ms",
-        \                       "timings/predicted_per_token_ms",
-        \                       "timings/predicted_per_second",
-        \                       "truncated",
-        \                       "tokens_cached",
-        \                     ],
-        \ }
+    let l:response_fields = [
+        \ "content",
+        \ "timings/prompt_n",
+        \ "timings/prompt_ms",
+        \ "timings/prompt_per_token_ms",
+        \ "timings/prompt_per_second",
+        \ "timings/predicted_n",
+        \ "timings/predicted_ms",
+        \ "timings/predicted_per_token_ms",
+        \ "timings/predicted_per_second",
+        \ "truncated",
+        \ "tokens_cached",
+        \ ]
+
+    if g:llama_config.fim_model_type ==# 'zeta'
+        " zeta-2.1 expects a custom suffix-prefix-middle prompt; we build it
+        " here and use the standard /completion endpoint. the editable region
+        " is the current line, so the prefix lines are just what comes BEFORE
+        " the current line and the suffix lines are what comes AFTER it
+        let l:lines_prefix = split(l:prefix, "\n", 1)
+        if !empty(l:lines_prefix) && l:lines_prefix[-1] ==# ''
+            call remove(l:lines_prefix, -1)
+        endif
+
+        let l:lines_suffix = split(l:suffix, "\n", 1)
+        if !empty(l:lines_suffix) && l:lines_suffix[0] ==# l:ctx_local['line_cur_suffix']
+            call remove(l:lines_suffix, 0)
+        endif
+        while !empty(l:lines_suffix) && l:lines_suffix[-1] ==# ''
+            call remove(l:lines_suffix, -1)
+        endwhile
+
+        let l:zeta_prompt = s:build_zeta_prompt(
+            \ l:lines_prefix,
+            \ l:lines_suffix,
+            \ l:ctx_local['line_cur_prefix'],
+            \ l:ctx_local['line_cur_suffix'],
+            \ l:extra,
+            \ expand('%')
+            \ )
+
+        let l:request = {
+            \ 'id_slot':          0,
+            \ 'prompt':           l:zeta_prompt,
+            \ 'n_predict':        g:llama_config.n_predict,
+            \ 'stop':             ["<|marker_2|>"] + g:llama_config.stop_strings,
+            \ 'top_k':            40,
+            \ 'top_p':            0.90,
+            \ 'samplers':         ["top_k", "top_p"],
+            \ 'stream':           v:false,
+            \ 'cache_prompt':     v:true,
+            \ 't_max_prompt_ms':  g:llama_config.t_max_prompt_ms,
+            \ 't_max_predict_ms': l:t_max_predict_ms,
+            \ 'response_fields':  l:response_fields,
+            \ }
+    else
+        let l:request = {
+            \ 'id_slot':          0,
+            \ 'input_prefix':     l:prefix,
+            \ 'input_suffix':     l:suffix,
+            \ 'input_extra':      l:extra,
+            \ 'prompt':           l:middle,
+            \ 'n_predict':        g:llama_config.n_predict,
+            \ 'stop':             g:llama_config.stop_strings,
+            \ 'n_indent':         l:indent,
+            \ 'top_k':            40,
+            \ 'top_p':            0.90,
+            \ 'samplers':         ["top_k", "top_p", "infill"],
+            \ 'stream':           v:false,
+            \ 'cache_prompt':     v:true,
+            \ 't_max_prompt_ms':  g:llama_config.t_max_prompt_ms,
+            \ 't_max_predict_ms': l:t_max_predict_ms,
+            \ 'response_fields':  l:response_fields,
+            \ }
+    endif
 
     let l:curl_command = [
         \ "curl",
@@ -852,9 +997,10 @@ function! llama#fim(pos_x, pos_y, is_auto, prev, use_cache) abort
 
     " send the request asynchronously
     let l:request_json = json_encode(l:request)
+    let l:cb_args = [l:hashes, l:ctx_local['line_cur_prefix'], l:ctx_local['line_cur_suffix']]
     if s:ghost_text_nvim
         let s:current_job_fim = jobstart(l:curl_command, {
-            \ 'on_stdout': function('s:fim_on_response', [l:hashes]),
+            \ 'on_stdout': function('s:fim_on_response', l:cb_args),
             \ 'on_exit':   function('s:fim_on_exit'),
             \ 'stdout_buffered': v:true
             \ })
@@ -862,7 +1008,7 @@ function! llama#fim(pos_x, pos_y, is_auto, prev, use_cache) abort
         call chanclose(s:current_job_fim, 'stdin')
     elseif s:ghost_text_vim
         let s:current_job_fim = job_start(l:curl_command, {
-            \ 'out_cb':    function('s:fim_on_response', [l:hashes]),
+            \ 'out_cb':    function('s:fim_on_response', l:cb_args),
             \ 'exit_cb':   function('s:fim_on_exit')
             \ })
 
@@ -891,7 +1037,7 @@ function! llama#fim(pos_x, pos_y, is_auto, prev, use_cache) abort
 endfunction
 
 " callback that processes the FIM result from the server
-function! s:fim_on_response(hashes, job_id, data, event = v:null)
+function! s:fim_on_response(hashes, line_cur_prefix, line_cur_suffix, job_id, data, event = v:null)
     if s:ghost_text_nvim
         let l:raw = join(a:data, "\n")
     elseif s:ghost_text_vim
@@ -913,6 +1059,15 @@ function! s:fim_on_response(hashes, job_id, data, event = v:null)
         return
     endtry
 
+    " for zeta we need to extract the insertion text from between the markers
+    " and re-encode the response so the rest of the pipeline (cache,
+    " s:fim_render, ...) sees a normal completion response
+    if g:llama_config.fim_model_type ==# 'zeta' && has_key(l:response, 'content')
+        let l:response['content'] = s:parse_zeta_content(
+            \ l:response['content'], a:line_cur_prefix, a:line_cur_suffix)
+        let l:raw = json_encode(l:response)
+    endif
+
     " put the response in the cache
     for l:hash in a:hashes
         call s:cache_insert(l:hash, l:raw)
@@ -921,7 +1076,7 @@ function! s:fim_on_response(hashes, job_id, data, event = v:null)
     " if nothing is currently displayed - show the hint directly
     if !s:fim_hint_shown || !s:fim_data['can_accept']
         " log only non-speculative fims for now
-        call llama#debug_log('fim_on_response', get(json_decode(l:raw), 'content', ''))
+        call llama#debug_log('fim_on_response', get(l:response, 'content', ''))
 
         let l:pos_x = col('.') - 1
         let l:pos_y = line('.')

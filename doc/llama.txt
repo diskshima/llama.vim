@@ -109,6 +109,7 @@ Currently the default config is:
 		    \ 'endpoint_inst':          'http://127.0.0.1:8012/v1/chat/completions',
 		    \ 'model_fim':              '',
 		    \ 'model_inst':             '',
+		    \ 'fim_model_type':         'qwen',
 		    \ 'api_key':                '',
 		    \ 'n_prefix':               256,
 		    \ 'n_suffix':               64,
@@ -139,6 +140,8 @@ Currently the default config is:
 <
 
 - {endpoint_fim}		llama.cpp server endpoint for FIM completion
+						- for `fim_model_type='qwen'`: use `/infill` (default)
+						- for `fim_model_type='zeta'`: use `/completion`
 
 - {endpoint_inst}		llama.cpp server endpoint for instruction completion
 
@@ -149,6 +152,16 @@ Currently the default config is:
 
 - {model_inst}			model name for instruction completion (optional)
 						recommended: gpt-oss-120b
+
+- {fim_model_type}		prompt format used for FIM completions:
+						- `'qwen'` (default): standard FIM via the `/infill`
+						  endpoint, e.g. Qwen2.5/3-Coder
+						- `'zeta'`: next-edit-prediction format used by
+						  zeta-2.1 (https://huggingface.co/adilkairolla/zeta-2.1-GGUF).
+						  The plugin builds a suffix-prefix-middle prompt with
+						  `<|marker_1|>` / `<|user_cursor|>` / `<|marker_2|>`
+						  region tokens and posts it to the `/completion`
+						  endpoint. Set `endpoint_fim` accordingly.
 
 - {n_prefix}			number of lines before the cursor location to include
 						in the local prefix
@@ -236,7 +249,20 @@ Example:
 			end,
 		}
 <
-4. Force single-line FIM completion (lazy.nvim, lua):
+4. Use the zeta-2.1 next-edit-prediction model:
+>vim
+		let g:llama_config = {
+		    \ 'fim_model_type': 'zeta',
+		    \ 'endpoint_fim':   'http://127.0.0.1:8012/completion',
+		    \ }
+<
+   Then start the server with the Zeta GGUF:
+>sh
+		llama-server -m zeta-2.1-Q4_K_M.gguf --port 8012 \
+		    -ngl 99 -fa --ctx-size 32768 --cache-reuse 256
+<
+
+5. Force single-line FIM completion (lazy.nvim, lua):
 >lua
 		{
 			'ggml-org/llama.vim',

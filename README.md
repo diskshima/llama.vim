@@ -163,6 +163,34 @@ Use `:help llama` for more details.
 
 The plugin requires FIM-compatible models: [HF collection](https://huggingface.co/collections/ggml-org/llamavim-6720fece33898ac10544ecf9)
 
+### Using Zeta 2.1 (next-edit prediction)
+
+The plugin can also drive [`adilkairolla/zeta-2.1-GGUF`](https://huggingface.co/adilkairolla/zeta-2.1-GGUF),
+a code edit prediction model based on Llama 3 8B. Zeta uses a custom
+suffix-prefix-middle prompt with `<|marker_1|>` / `<|user_cursor|>` /
+`<|marker_2|>` region tokens, so the plugin builds the prompt itself and talks
+to the standard llama.cpp `/completion` endpoint instead of `/infill`.
+
+1. Start `llama-server` with the Zeta GGUF (no special FIM flags needed):
+
+    ```bash
+    llama-server -m zeta-2.1-Q4_K_M.gguf --port 8012 \
+        -ngl 99 -fa --ctx-size 32768 --cache-reuse 256
+    ```
+
+2. Configure the plugin to use the Zeta prompt format and point
+   `endpoint_fim` at `/completion`:
+
+    ```vim
+    let g:llama_config = {
+        \ 'fim_model_type': 'zeta',
+        \ 'endpoint_fim':   'http://127.0.0.1:8012/completion',
+        \ }
+    ```
+
+Instruction-based editing (`<leader>lli`) still uses `endpoint_inst`, so you
+can keep using a separate chat-capable model for that.
+
 ## Examples
 
 <img width="1758" alt="image" src="https://github.com/user-attachments/assets/8f5748b3-183a-4b7f-90e1-9148f0a58883">
