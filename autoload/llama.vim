@@ -685,13 +685,38 @@ endfunction
 function! s:parse_zeta_content(content, line_cur_prefix, line_cur_suffix) abort
     let l:c = a:content
 
-    " trim leading whitespace and the opening marker
-    let l:c = substitute(l:c, '^\s*', '', '')
-    let l:c = substitute(l:c, '^<|marker_1|>\n\?', '', '')
+    " trim leading whitespace
+    while !empty(l:c) && (l:c[0:0] ==# ' ' || l:c[0:0] ==# "\t" || l:c[0:0] ==# "\n" || l:c[0:0] ==# "\r")
+        let l:c = strpart(l:c, 1)
+    endwhile
 
-    " the closing marker should have been stripped by the stop string, but be defensive
-    let l:c = substitute(l:c, '<|marker_2|>.*$', '', '')
-    let l:c = substitute(l:c, '\n\+$', '', '')
+    " strip leading <|marker_1|> (and an optional following newline)
+    let l:m1 = '<|marker_1|>'
+    if stridx(l:c, l:m1) == 0
+        let l:c = strpart(l:c, len(l:m1))
+        if l:c[0:0] ==# "\n"
+            let l:c = strpart(l:c, 1)
+        endif
+    endif
+
+    " the closing marker is normally stripped by the stop string, but be
+    " defensive and drop everything from <|marker_2|> onwards
+    let l:m2_off = stridx(l:c, '<|marker_2|>')
+    if l:m2_off >= 0
+        let l:c = strpart(l:c, 0, l:m2_off)
+    endif
+
+    " also drop any stray <|marker_1|> that may appear later in the output
+    let l:m1_off = stridx(l:c, l:m1)
+    while l:m1_off >= 0
+        let l:c = strpart(l:c, 0, l:m1_off) . strpart(l:c, l:m1_off + len(l:m1))
+        let l:m1_off = stridx(l:c, l:m1)
+    endwhile
+
+    " strip trailing newlines
+    while !empty(l:c) && l:c[-1:] ==# "\n"
+        let l:c = strpart(l:c, 0, len(l:c) - 1)
+    endwhile
 
     " strip the original prefix/suffix that the model echoed back
     if !empty(a:line_cur_prefix) && stridx(l:c, a:line_cur_prefix) == 0
@@ -961,6 +986,7 @@ function! llama#fim(pos_x, pos_y, is_auto, prev, use_cache) abort
             \ 'samplers':         ["top_k", "top_p"],
             \ 'stream':           v:false,
             \ 'cache_prompt':     v:true,
+            \ 'parse_special':    v:true,
             \ 't_max_prompt_ms':  g:llama_config.t_max_prompt_ms,
             \ 't_max_predict_ms': l:t_max_predict_ms,
             \ 'response_fields':  l:response_fields,
