@@ -182,10 +182,18 @@ to the standard llama.cpp `/completion` endpoint instead of `/infill`.
    `endpoint_fim` at `/completion`:
 
     ```vim
+    " put before llama.vim loads
     let g:llama_config = {
         \ 'fim_model_type': 'zeta',
         \ 'endpoint_fim':   'http://127.0.0.1:8012/completion',
         \ }
+    ```
+
+    Or set the keys individually (works at any time):
+
+    ```vim
+    let g:llama_config.fim_model_type = 'zeta'
+    let g:llama_config.endpoint_fim   = 'http://127.0.0.1:8012/completion'
     ```
 
 Instruction-based editing (`<leader>lli`) still uses `endpoint_inst`, so you

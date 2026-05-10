@@ -130,6 +130,18 @@ endfor
 
 let g:llama_config = extendnew(s:default_config, llama_config, 'force')
 
+" ensure that g:llama_config has all default keys.
+" if the user reassigns `g:llama_config = {partial-dict}` after the plugin is
+" loaded the initial merge above is lost; this self-heals by re-merging the
+" defaults on the next access from a hot path
+function! s:ensure_config() abort
+    if !exists('g:llama_config') || type(g:llama_config) != v:t_dict
+        let g:llama_config = copy(s:default_config)
+    elseif !has_key(g:llama_config, 'ring_update_ms')
+        let g:llama_config = extendnew(s:default_config, g:llama_config, 'force')
+    endif
+endfunction
+
 let s:llama_enabled = v:false
 
 " containes cached responses from the server
@@ -531,6 +543,7 @@ endfunction
 " picks a queued chunk, sends it for processing and adds it to s:ring_chunks
 " called every g:llama_config.ring_update_ms
 function! s:ring_update()
+    call s:ensure_config()
     call timer_start(g:llama_config.ring_update_ms, {-> s:ring_update()})
 
     " skip update if not in normal model and the cursor has moved recently
@@ -780,6 +793,8 @@ endfunction
 
 " necessary for 'inoremap <expr>'
 function! llama#fim_inline(is_auto, use_cache) abort
+    call s:ensure_config()
+
     " exit if not enabled
     if !s:llama_enabled
         return ''
@@ -799,6 +814,8 @@ endfunction
 " the main FIM call
 " takes local context around the cursor and sends it together with the extra context to the server for completion
 function! llama#fim(pos_x, pos_y, is_auto, prev, use_cache) abort
+    call s:ensure_config()
+
     let l:pos_x = a:pos_x
     let l:pos_y = a:pos_y
 
@@ -1094,6 +1111,8 @@ function! s:fim_on_exit(job_id, exit_code, event = v:null)
 endfunction
 
 function! s:on_move()
+    call s:ensure_config()
+
     let s:t_last_move = reltime()
 
     call llama#fim_hide()
@@ -1450,6 +1469,8 @@ function! llama#fim_accept(accept_type)
 endfunction
 
 function! llama#fim_hide()
+    call s:ensure_config()
+
     let s:fim_hint_shown = v:false
 
     " clear the virtual text

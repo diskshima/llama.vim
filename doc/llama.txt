@@ -251,10 +251,16 @@ Example:
 <
 4. Use the zeta-2.1 next-edit-prediction model:
 >vim
+		" put before llama.vim loads
 		let g:llama_config = {
 		    \ 'fim_model_type': 'zeta',
 		    \ 'endpoint_fim':   'http://127.0.0.1:8012/completion',
 		    \ }
+<
+   Or set the keys individually (works at any time):
+>vim
+		let g:llama_config.fim_model_type = 'zeta'
+		let g:llama_config.endpoint_fim   = 'http://127.0.0.1:8012/completion'
 <
    Then start the server with the Zeta GGUF:
 >sh
